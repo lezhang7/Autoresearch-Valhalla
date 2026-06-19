@@ -1,0 +1,15 @@
+# Local / editor / OS cruft
+.DS_Store
+*.swp
+*~
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Claude Code session-local state (not part of the project)
+.claude/
+.claude/settings.local.json
+
+# Don't commit a local writable clone if someone nests one
+/.valhalla/

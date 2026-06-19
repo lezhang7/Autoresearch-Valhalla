@@ -1,0 +1,23 @@
+name: validate-experiences
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Validate experience records
+        run: |
+          chmod +x bin/valhalla
+          python3 bin/valhalla validate
+      - name: Smoke-test the CLI
+        run: |
+          python3 bin/valhalla stats
+          python3 bin/valhalla search "learning rate" --limit 3

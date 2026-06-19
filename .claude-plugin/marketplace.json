@@ -1,0 +1,24 @@
+{
+  "name": "valhalla",
+  "description": "Valhalla — a shared knowledge base of AI-research experiences (failures and successes) that Claude Code consults before committing to a research direction, so agents don't walk a failed path twice.",
+  "owner": {
+    "name": "lezhang7",
+    "url": "https://github.com/lezhang7/Autoresearch-Valhalla"
+  },
+  "metadata": {
+    "description": "Autoresearch-Valhalla: stand on the shoulders of failed research.",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "valhalla",
+      "description": "Search a shared base of AI-research experiences (what failed, what worked, and why) before designing experiments, choosing configs, debugging runs, or driving an autoresearch loop — and record new experiences afterward.",
+      "source": "./",
+      "strict": false,
+      "category": "development",
+      "skills": ["./skills/valhalla"],
+      "homepage": "https://github.com/lezhang7/Autoresearch-Valhalla",
+      "keywords": ["research", "ml", "ai", "experiments", "knowledge-base", "autoresearch", "failures", "lessons"]
+    }
+  ]
+}

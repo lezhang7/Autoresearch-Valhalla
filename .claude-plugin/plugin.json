@@ -1,0 +1,12 @@
+{
+  "name": "valhalla",
+  "description": "Search a shared base of AI-research experiences (what failed, what worked, and why) before designing experiments, choosing configs, debugging runs, or driving an autoresearch loop — and record new experiences afterward.",
+  "version": "0.1.0",
+  "author": {
+    "name": "lezhang7",
+    "url": "https://github.com/lezhang7"
+  },
+  "homepage": "https://github.com/lezhang7/Autoresearch-Valhalla",
+  "license": "MIT",
+  "keywords": ["research", "ml", "ai", "autoresearch", "knowledge-base", "lessons"]
+}

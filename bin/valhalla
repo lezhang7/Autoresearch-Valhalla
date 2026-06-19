@@ -1,0 +1,678 @@
+#!/usr/bin/env python3
+"""valhalla — search and contribute to the Valhalla autoresearch experience base.
+
+Valhalla is a shared, version-controlled knowledge base of AI-research
+*experiences*: what someone tried, whether it failed or worked, the root cause,
+and the lesson — organized by contributor and project. This CLI lets a human, or
+a Claude Code agent mid-research, query those experiences *before* committing to
+a direction, and append new ones *after* a run resolves.
+
+Philosophy: in the age of large-scale agent-driven research, do not walk a failed
+path twice. Stand on Valhalla's shoulders and push the frontier instead of
+re-discovering the same dead ends.
+
+Pure standard library — no third-party dependencies. Python 3.8+.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+VERSION = "0.1.0"
+
+# --- valid vocabulary (kept loose on purpose; warnings, not hard errors) -------
+OUTCOMES = ("failure", "success", "partial", "mixed")
+REQUIRED_FIELDS = ("title", "author", "project", "domain", "outcome", "tags", "date")
+
+
+# --- home / path resolution ----------------------------------------------------
+def resolve_home() -> Path:
+    """Locate the Valhalla checkout that holds the experiences/ directory.
+
+    Resolution order, most specific first:
+      1. $VALHALLA_HOME            — explicit override
+      2. $CLAUDE_PLUGIN_ROOT       — when installed as a Claude Code plugin
+      3. the repo this script lives in (bin/valhalla -> <repo>)
+      4. ~/.valhalla               — default install.sh clone location
+    """
+    env = os.environ.get("VALHALLA_HOME")
+    if env:
+        return Path(env).expanduser()
+
+    plugin_root = os.environ.get("CLAUDE_PLUGIN_ROOT")
+    if plugin_root and (Path(plugin_root) / "experiences").is_dir():
+        return Path(plugin_root)
+
+    here = Path(__file__).resolve().parent.parent
+    if (here / "experiences").is_dir():
+        return here
+
+    return (Path.home() / ".valhalla").expanduser()
+
+
+def experiences_dir(home: Path) -> Path:
+    return home / "experiences"
+
+
+# --- terminal styling (degrades gracefully) ------------------------------------
+def _use_color() -> bool:
+    return sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+
+def _c(text: str, code: str) -> str:
+    if not _use_color():
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def bold(t: str) -> str:
+    return _c(t, "1")
+
+
+def dim(t: str) -> str:
+    return _c(t, "2")
+
+
+def colored_outcome(outcome: str) -> str:
+    o = (outcome or "").lower()
+    if o == "failure":
+        return _c("✗ failure", "31")  # red
+    if o == "success":
+        return _c("✓ success", "32")  # green
+    if o in ("partial", "mixed"):
+        return _c("~ " + o, "33")  # yellow
+    return outcome or "?"
+
+
+# --- frontmatter parsing (minimal YAML subset, no PyYAML) ----------------------
+def _strip_quotes(v: str) -> str:
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        return v[1:-1]
+    return v
+
+
+def _parse_list(v: str):
+    v = v.strip()
+    if v.startswith("[") and v.endswith("]"):
+        v = v[1:-1]
+    parts = [p.strip() for p in v.split(",")]
+    return [_strip_quotes(p) for p in parts if p.strip()]
+
+
+def parse_record(path: Path) -> dict:
+    """Parse one experience file into {meta, body, path}.
+
+    Frontmatter is the block between the first two `---` fences. We support the
+    small subset of YAML actually used by the template: `key: value` scalars and
+    `tags: [a, b]` / `tags: a, b` lists.
+    """
+    text = path.read_text(encoding="utf-8", errors="replace")
+    meta: dict = {}
+    body = text
+
+    if text.startswith("---"):
+        # find the closing fence on its own line
+        end = re.search(r"\n---[ \t]*\r?\n", text)
+        if end:
+            fm = text[3:end.start()]
+            body = text[end.end():]
+            for raw in fm.splitlines():
+                line = raw.rstrip()
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                if ":" not in line:
+                    continue
+                key, _, val = line.partition(":")
+                key = key.strip()
+                val = val.strip()
+                if key == "tags":
+                    meta[key] = _parse_list(val)
+                else:
+                    meta[key] = _strip_quotes(val)
+
+    return {"meta": meta, "body": body, "path": path}
+
+
+def iter_records(home: Path):
+    edir = experiences_dir(home)
+    if not edir.is_dir():
+        return
+    for path in sorted(edir.rglob("*.md")):
+        name = path.name.lower()
+        if name in ("readme.md", "index.md", "_template.md"):
+            continue
+        try:
+            yield parse_record(path)
+        except Exception as exc:  # never let one bad file kill a search
+            sys.stderr.write(dim(f"warning: could not parse {path}: {exc}\n"))
+
+
+# --- relative-path helpers ------------------------------------------------------
+def rel(home: Path, path: Path) -> str:
+    try:
+        return str(path.relative_to(home))
+    except ValueError:
+        return str(path)
+
+
+def record_user_project(home: Path, rec: dict):
+    """Infer (user, project) from the path experiences/<user>/<project>/file.md,
+    falling back to frontmatter where the path is shallow."""
+    try:
+        parts = rec["path"].relative_to(experiences_dir(home)).parts
+    except ValueError:
+        parts = ()
+    user = parts[0] if len(parts) >= 1 else rec["meta"].get("author", "?")
+    project = parts[1] if len(parts) >= 2 else rec["meta"].get("project", "?")
+    return user, project
+
+
+# --- search ---------------------------------------------------------------------
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def tokenize(s: str):
+    return _TOKEN_RE.findall((s or "").lower())
+
+
+def score_record(rec: dict, terms, phrase: str):
+    """Weighted keyword score. Heavier weight on title/tags/domain than body."""
+    meta = rec["meta"]
+    title = (meta.get("title", "")).lower()
+    tags = " ".join(meta.get("tags", []) if isinstance(meta.get("tags"), list) else []).lower()
+    domain = (meta.get("domain", "")).lower()
+    project = (meta.get("project", "")).lower()
+    author = (meta.get("author", "")).lower()
+    body = rec["body"].lower()
+
+    fields = [
+        (title, 6),
+        (tags, 5),
+        (domain, 4),
+        (project, 3),
+        (author, 2),
+        (body, 1),
+    ]
+
+    score = 0.0
+    matched_terms = set()
+    for text, weight in fields:
+        toks = set(tokenize(text))
+        for term in terms:
+            if term in toks:
+                score += weight
+                matched_terms.add(term)
+            elif weight >= 4 and term in text:  # substring credit on key fields
+                score += weight * 0.5
+                matched_terms.add(term)
+
+    # body frequency (capped) so a deeply-relevant writeup ranks up
+    if terms:
+        freq = sum(body.count(t) for t in terms)
+        score += min(freq, 8) * 0.5
+
+    # phrase bonus
+    if phrase and len(phrase) > 3:
+        if phrase in title:
+            score += 8
+        elif phrase in body:
+            score += 3
+
+    # coverage bonus: reward records that hit *many distinct* query terms
+    if terms:
+        score += (len(matched_terms) / len(set(terms))) * 4
+
+    return score
+
+
+def _passes_filters(rec, args):
+    meta = rec["meta"]
+    if args.domain and args.domain.lower() not in (meta.get("domain", "")).lower():
+        return False
+    if args.outcome and (meta.get("outcome", "")).lower() != args.outcome.lower():
+        return False
+    if args.user and args.user.lower() not in (meta.get("author", "")).lower() \
+            and ("/" + args.user.lower() + "/") not in ("/" + str(rec["path"]).lower()):
+        return False
+    if args.project and args.project.lower() not in (meta.get("project", "")).lower():
+        return False
+    if getattr(args, "tag", None):
+        rec_tags = [t.lower() for t in (meta.get("tags") or [])]
+        if args.tag.lower() not in rec_tags:
+            return False
+    return True
+
+
+def extract_lesson(body: str) -> str:
+    """Pull the most actionable snippet: prefer a Lesson / takeaway / what-to-do
+    section, else the first substantive paragraph."""
+    patterns = [
+        r"#+\s*(?:lesson|takeaway|what to do|do instead|recommendation)",
+    ]
+    lines = body.splitlines()
+    for i, line in enumerate(lines):
+        if any(re.match(p, line.strip(), re.IGNORECASE) for p in patterns):
+            chunk = []
+            for nxt in lines[i + 1:]:
+                if nxt.strip().startswith("#"):
+                    break
+                chunk.append(nxt)
+            snippet = " ".join(x.strip() for x in chunk if x.strip())
+            if snippet:
+                return snippet
+    # fallback: first non-heading paragraph
+    for line in lines:
+        s = line.strip()
+        if s and not s.startswith("#") and not s.startswith("---"):
+            return s
+    return ""
+
+
+def truncate(s: str, n: int) -> str:
+    s = s.strip()
+    return s if len(s) <= n else s[: n - 1].rstrip() + "…"
+
+
+def cmd_search(args):
+    home = resolve_home()
+    terms = tokenize(args.query)
+    phrase = args.query.strip().lower()
+    if not terms:
+        sys.stderr.write("error: empty query\n")
+        return 2
+
+    scored = []
+    for rec in iter_records(home):
+        if not _passes_filters(rec, args):
+            continue
+        s = score_record(rec, terms, phrase)
+        if s > 0:
+            scored.append((s, rec))
+
+    scored.sort(key=lambda x: (-x[0], str(x[1]["path"])))
+    top = scored[: args.limit]
+
+    if not top:
+        print(dim(f"No matching experiences in {experiences_dir(home)}."))
+        print(dim("Be the first to record one:  valhalla add"))
+        return 0
+
+    print(bold(f"⚔  Valhalla — {len(top)} experience(s) for: {args.query}"))
+    print(dim(f"   ({len(scored)} matched, searching {experiences_dir(home)})\n"))
+
+    for i, (s, rec) in enumerate(top, 1):
+        meta = rec["meta"]
+        user, project = record_user_project(home, rec)
+        title = meta.get("title", rec["path"].stem)
+        print(f"{bold(str(i) + '.')} {bold(title)}   [{colored_outcome(meta.get('outcome', '?'))}]")
+        meta_line = f"   {dim('domain:')} {meta.get('domain', '?')}   {dim('by')} {user}   {dim('project:')} {project}"
+        if meta.get("date"):
+            meta_line += f"   {dim(meta['date'])}"
+        print(meta_line)
+        tags = meta.get("tags") or []
+        if tags:
+            print(f"   {dim('tags:')} {', '.join(tags)}")
+        if args.full:
+            print()
+            print(rec["body"].strip())
+        else:
+            lesson = extract_lesson(rec["body"])
+            if lesson:
+                print(f"   {dim('lesson →')} {truncate(lesson, 240)}")
+        print(f"   {dim('→ ' + rel(home, rec['path']))}")
+        print()
+
+    if not args.full:
+        print(dim("Read one in full:  valhalla show <path>   (or pass --full)"))
+    return 0
+
+
+# --- show ------------------------------------------------------------------------
+def _resolve_path(home: Path, ref: str) -> Path:
+    p = Path(ref)
+    candidates = [p, home / ref, experiences_dir(home) / ref]
+    for c in candidates:
+        if c.is_file():
+            return c
+    # last resort: match by stem
+    matches = [r["path"] for r in iter_records(home) if r["path"].stem == p.stem]
+    if len(matches) == 1:
+        return matches[0]
+    raise FileNotFoundError(ref)
+
+
+def cmd_show(args):
+    home = resolve_home()
+    try:
+        path = _resolve_path(home, args.path)
+    except FileNotFoundError:
+        sys.stderr.write(f"error: no experience found for '{args.path}'\n")
+        return 1
+    print(path.read_text(encoding="utf-8", errors="replace"))
+    return 0
+
+
+# --- list ------------------------------------------------------------------------
+def cmd_list(args):
+    home = resolve_home()
+    rows = []
+    for rec in iter_records(home):
+        if not _passes_filters(rec, args):
+            continue
+        meta = rec["meta"]
+        user, project = record_user_project(home, rec)
+        rows.append((user, project, meta.get("outcome", "?"),
+                     meta.get("domain", "?"), meta.get("title", rec["path"].stem),
+                     rel(home, rec["path"])))
+    rows.sort()
+    if not rows:
+        print(dim("No experiences match."))
+        return 0
+    print(bold(f"{len(rows)} experience(s):\n"))
+    for user, project, outcome, domain, title, path in rows:
+        print(f"  [{colored_outcome(outcome)}] {bold(title)}")
+        print(f"     {dim(user + ' / ' + project + '  ·  ' + domain)}")
+        print(f"     {dim('→ ' + path)}")
+    return 0
+
+
+# --- stats -----------------------------------------------------------------------
+def _tally(counter, key):
+    counter[key] = counter.get(key, 0) + 1
+
+
+def cmd_stats(args):
+    home = resolve_home()
+    total = 0
+    by_outcome, by_domain, by_user, tags = {}, {}, {}, {}
+    for rec in iter_records(home):
+        total += 1
+        meta = rec["meta"]
+        _tally(by_outcome, (meta.get("outcome", "?")).lower())
+        _tally(by_domain, meta.get("domain", "?"))
+        user, _ = record_user_project(home, rec)
+        _tally(by_user, user)
+        for t in (meta.get("tags") or []):
+            _tally(tags, t.lower())
+
+    print(bold(f"⚔  Valhalla holds {total} experience(s)\n"))
+
+    def show(title, counter, n=None):
+        print(bold(title))
+        items = sorted(counter.items(), key=lambda x: (-x[1], x[0]))
+        if n:
+            items = items[:n]
+        for k, v in items:
+            bar = "█" * min(v, 40)
+            print(f"  {v:>4}  {k:<22} {dim(bar)}")
+        print()
+
+    if total:
+        show("By outcome", by_outcome)
+        show("By domain", by_domain)
+        show("By contributor", by_user)
+        show("Top tags", tags, n=15)
+    return 0
+
+
+def cmd_users(args):
+    home = resolve_home()
+    users = {}
+    for rec in iter_records(home):
+        u, _ = record_user_project(home, rec)
+        _tally(users, u)
+    for u, n in sorted(users.items(), key=lambda x: (-x[1], x[0])):
+        print(f"{n:>4}  {u}")
+    return 0
+
+
+def cmd_projects(args):
+    home = resolve_home()
+    projs = {}
+    for rec in iter_records(home):
+        u, p = record_user_project(home, rec)
+        _tally(projs, f"{u}/{p}")
+    for p, n in sorted(projs.items(), key=lambda x: (-x[1], x[0])):
+        print(f"{n:>4}  {p}")
+    return 0
+
+
+# --- add -------------------------------------------------------------------------
+def slugify(s: str) -> str:
+    s = (s or "").strip().lower()
+    s = re.sub(r"[^a-z0-9]+", "-", s)
+    return s.strip("-") or "untitled"
+
+
+TEMPLATE = """---
+title: {title}
+author: {author}
+project: {project}
+domain: {domain}
+outcome: {outcome}
+tags: [{tags}]
+date: {date}
+---
+
+## Context
+{context}
+
+## Approach
+What was tried, concretely (config, scale, key hyperparameters).
+
+## Outcome
+What actually happened — metrics, failure mode, error, or the win.
+
+## Root cause
+Why it happened. The mechanism, not just the symptom.
+
+## Lesson
+The one actionable takeaway for the next researcher. What to do instead.
+
+## References
+Links, papers, commits, runs.
+"""
+
+
+def _prompt(label, default=""):
+    suffix = f" [{default}]" if default else ""
+    try:
+        val = input(f"{label}{suffix}: ").strip()
+    except EOFError:
+        val = ""
+    return val or default
+
+
+def cmd_add(args):
+    home = resolve_home()
+    edir = experiences_dir(home)
+    if not edir.is_dir():
+        sys.stderr.write(f"error: experiences dir not found at {edir}\n")
+        sys.stderr.write("Run inside a Valhalla checkout, or set $VALHALLA_HOME.\n")
+        return 1
+
+    interactive = not args.title
+    title = args.title or _prompt("Title (one line)")
+    if not title:
+        sys.stderr.write("error: a title is required\n")
+        return 2
+    author = args.author or os.environ.get("VALHALLA_AUTHOR") or _prompt(
+        "Your handle", os.environ.get("USER", "anon"))
+    project = args.project or _prompt("Project")
+    domain = args.domain or _prompt("Domain (e.g. llm-pretraining, rl, diffusion, rag, evaluation)")
+    outcome = args.outcome or _prompt("Outcome (failure/success/partial)", "failure")
+    tags = args.tags or _prompt("Tags (comma separated)")
+    context = args.context or (_prompt("One-line context") if interactive else "")
+
+    today = _dt.date.today().isoformat()
+    tags_norm = ", ".join(t.strip() for t in tags.split(",") if t.strip())
+    content = TEMPLATE.format(
+        title=title, author=author, project=project or "misc",
+        domain=domain or "general", outcome=outcome or "failure",
+        tags=tags_norm, date=today, context=context or "What were you trying to do?",
+    )
+
+    dest_dir = edir / slugify(author) / slugify(project or "misc")
+    dest = dest_dir / f"{today}-{slugify(title)}.md"
+    if args.dry_run:
+        print(dim(f"# would write: {rel(home, dest)}\n"))
+        print(content)
+        return 0
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        sys.stderr.write(f"error: {rel(home, dest)} already exists\n")
+        return 1
+    dest.write_text(content, encoding="utf-8")
+    print(bold("Recorded experience ⚔"))
+    print(f"  {rel(home, dest)}")
+    print(dim("\nEdit the sections, then contribute it back:"))
+    print(dim("  git add -A && git commit -m 'experience: " + truncate(title, 50) + "' && git push"))
+    print(dim("  (or open a pull request — see CONTRIBUTING.md)"))
+    return 0
+
+
+# --- sync ------------------------------------------------------------------------
+def _git(home, *git_args):
+    return subprocess.run(["git", "-C", str(home), *git_args],
+                          capture_output=True, text=True)
+
+
+def cmd_sync(args):
+    home = resolve_home()
+    if not (home / ".git").is_dir():
+        sys.stderr.write(f"error: {home} is not a git checkout; nothing to sync.\n")
+        sys.stderr.write("If installed as a plugin, run:  /plugin marketplace update valhalla\n")
+        return 1
+    print(dim(f"git pull --ff-only  ({home})"))
+    r = _git(home, "pull", "--ff-only")
+    sys.stdout.write(r.stdout)
+    sys.stderr.write(r.stderr)
+    if r.returncode != 0:
+        return r.returncode
+    if args.push:
+        print(dim("git push"))
+        r2 = _git(home, "push")
+        sys.stdout.write(r2.stdout)
+        sys.stderr.write(r2.stderr)
+        return r2.returncode
+    return 0
+
+
+# --- home / validate -------------------------------------------------------------
+def cmd_home(args):
+    home = resolve_home()
+    print(home)
+    if not experiences_dir(home).is_dir():
+        sys.stderr.write(dim(f"(note: {experiences_dir(home)} does not exist yet)\n"))
+    return 0
+
+
+def cmd_validate(args):
+    home = resolve_home()
+    problems = 0
+    count = 0
+    for rec in iter_records(home):
+        count += 1
+        meta = rec["meta"]
+        missing = [f for f in REQUIRED_FIELDS if not meta.get(f)]
+        path = rel(home, rec["path"])
+        if missing:
+            problems += 1
+            sys.stderr.write(f"✗ {path}: missing field(s): {', '.join(missing)}\n")
+        outcome = (meta.get("outcome", "")).lower()
+        if outcome and outcome not in OUTCOMES:
+            sys.stderr.write(dim(f"  ! {path}: unusual outcome '{outcome}' "
+                                 f"(expected one of {', '.join(OUTCOMES)})\n"))
+    if problems:
+        sys.stderr.write(f"\n{problems} of {count} record(s) have problems.\n")
+        return 1
+    print(f"✓ all {count} experience record(s) valid")
+    return 0
+
+
+# --- argument parsing ------------------------------------------------------------
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="valhalla",
+        description="Search and contribute to the Valhalla autoresearch experience base. "
+                    "Don't walk a failed research path twice.",
+    )
+    p.add_argument("--version", action="version", version=f"valhalla {VERSION}")
+    sub = p.add_subparsers(dest="command")
+
+    def add_filters(sp):
+        sp.add_argument("--domain", help="filter by domain substring")
+        sp.add_argument("--outcome", choices=OUTCOMES, help="filter by outcome")
+        sp.add_argument("--user", help="filter by contributor")
+        sp.add_argument("--project", help="filter by project substring")
+        sp.add_argument("--tag", help="filter by exact tag")
+
+    s = sub.add_parser("search", help="rank experiences by relevance to a query")
+    s.add_argument("query", nargs="+", help="search terms")
+    add_filters(s)
+    s.add_argument("--limit", type=int, default=5, help="max results (default 5)")
+    s.add_argument("--full", action="store_true", help="print full records, not snippets")
+    s.set_defaults(func=cmd_search)
+
+    sh = sub.add_parser("show", help="print one experience in full")
+    sh.add_argument("path", help="path (relative to repo) or filename stem")
+    sh.set_defaults(func=cmd_show)
+
+    ls = sub.add_parser("list", help="list experiences (optionally filtered)")
+    add_filters(ls)
+    ls.set_defaults(func=cmd_list)
+
+    st = sub.add_parser("stats", help="show counts by outcome / domain / contributor")
+    st.set_defaults(func=cmd_stats)
+
+    sub.add_parser("users", help="list contributors").set_defaults(func=cmd_users)
+    sub.add_parser("projects", help="list projects").set_defaults(func=cmd_projects)
+
+    a = sub.add_parser("add", help="record a new experience")
+    a.add_argument("--title")
+    a.add_argument("--author")
+    a.add_argument("--project")
+    a.add_argument("--domain")
+    a.add_argument("--outcome", choices=OUTCOMES)
+    a.add_argument("--tags", help="comma separated")
+    a.add_argument("--context")
+    a.add_argument("--dry-run", action="store_true", help="print instead of writing")
+    a.set_defaults(func=cmd_add)
+
+    sy = sub.add_parser("sync", help="git pull latest experiences (--push to share yours)")
+    sy.add_argument("--push", action="store_true")
+    sy.set_defaults(func=cmd_sync)
+
+    sub.add_parser("home", help="print the resolved Valhalla directory").set_defaults(func=cmd_home)
+    sub.add_parser("validate", help="check all records parse and have required fields").set_defaults(func=cmd_validate)
+
+    return p
+
+
+def main(argv=None):
+    parser = build_parser()
+    # default the query positional for `search` so quotes are optional
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return 0
+    # `search` collects query as a list; join it
+    if args.command == "search" and isinstance(args.query, list):
+        args.query = " ".join(args.query)
+    try:
+        return args.func(args)
+    except KeyboardInterrupt:
+        return 130
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,54 @@
+name: ⚔ Record an experience
+description: Contribute a failed or successful AI-research experience to Valhalla
+title: "[experience] <one-line lesson>"
+labels: ["experience"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Prefer opening a pull request with a file under
+        `experiences/<your-handle>/<project>/` (see CONTRIBUTING.md). This issue
+        form is for when you'd rather hand off the lesson and let a maintainer
+        file it.
+  - type: input
+    id: title
+    attributes:
+      label: Title (the lesson in one line)
+      placeholder: Aggressive LR with no warmup → irrecoverable loss spike
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: Outcome
+      options: [failure, success, partial, mixed]
+    validations:
+      required: true
+  - type: input
+    id: domain
+    attributes:
+      label: Domain
+      placeholder: llm-pretraining | rl | diffusion | rag | evaluation | fine-tuning | agents | data | infra
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Context & Approach
+      description: What were you trying to do, and what did you try? Include config/scale.
+    validations:
+      required: true
+  - type: textarea
+    id: rootcause
+    attributes:
+      label: Root cause
+      description: Why did it happen? The mechanism, not just the symptom.
+    validations:
+      required: true
+  - type: textarea
+    id: lesson
+    attributes:
+      label: Lesson
+      description: The one actionable takeaway — what to do instead.
+    validations:
+      required: true
